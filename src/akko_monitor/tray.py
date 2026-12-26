@@ -35,6 +35,7 @@ def signatures():
       ('CreatePopupMenu',[],W.HMENU),('AppendMenuW',[W.HMENU,W.UINT,C.c_size_t,W.LPCWSTR],W.BOOL),
       ('DestroyMenu',[W.HMENU],W.BOOL),('SetForegroundWindow',[W.HWND],W.BOOL),
       ('GetCursorPos',[C.POINTER(W.POINT)],W.BOOL),
+      ('GetDoubleClickTime',[],W.UINT),
       ('TrackPopupMenu',[W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p],W.UINT),
       ('GetMessageW',[C.POINTER(W.MSG),W.HWND,W.UINT,W.UINT],W.BOOL),
       ('TranslateMessage',[C.POINTER(W.MSG)],W.BOOL),('DispatchMessageW',[C.POINTER(W.MSG)],C.c_ssize_t),
@@ -87,6 +88,7 @@ class Tray:
         self.menu=[];self.ready=threading.Event();self.error=None;self.last=None;self.stopped=False
         self.window_class=window_class
         self.gestures=Gestures(self.events.put);self.mouse_was_down=False;self.press_origin=None
+        self.native_press=False
         self.guid=GUID.from_buffer_copy(uuid.uuid5(uuid.NAMESPACE_URL,'https://github.com/Jazzwind/akko-link-monitor/'+window_class).bytes_le)
         self.thread=threading.Thread(target=self.run,name='AkkoTray',daemon=True)
     def start(self):
@@ -123,6 +125,32 @@ class Tray:
             command=u.TrackPopupMenu(menu,0x182,point.x,point.y,0,self.hwnd,None)
             if command:self.events.put(('tray',command))
         finally:u.DestroyMenu(menu);u.PostMessageW(self.hwnd,0,0,0)
+    def cancel_press(self):
+        self.gestures.cancel()
+        self.native_press=False;self.press_origin=None
+    def dragged(self,point):
+        return self.press_origin is not None and max(abs(a-b) for a,b in zip(point,self.press_origin))>8
+    def release_press(self,point):
+        if self.dragged(point):
+            self.cancel_press()
+        else:
+            # Polling can see the release just before the shell callback.
+            # A polled press alone must never open the battery panel.
+            anchor=point if self.native_press else None
+            self.gestures.up(time.time(),time.perf_counter(),anchor,u.GetDoubleClickTime()/1000)
+        self.mouse_was_down=False;self.native_press=False;self.press_origin=None
+    def handle_click(self,code,wp):
+        # NOTIFYICON_VERSION_4 supplies signed screen coordinates in wParam.
+        point=(C.c_short(wp).value,C.c_short(wp>>16).value)
+        if code in (0x201,0x203):
+            self.press_origin=point;self.native_press=True;self.mouse_was_down=True
+            self.gestures.down(time.time(),time.perf_counter(),code==0x203)
+        elif code==0x202:
+            self.release_press(point)
+        elif code in (0x204,0x205,0x7b,0x401):
+            self.cancel_press()
+            if code==0x401:  # NIN_KEYSELECT, not the mouse's extra NIN_SELECT.
+                self.events.put(('tray_batteries',*point))
     def poll_hold(self):
         down=bool(u.GetAsyncKeyState(1)&0x8000)
         point=W.POINT();u.GetCursorPos(C.byref(point))
@@ -133,13 +161,12 @@ class Tray:
             self.press_origin=(point.x,point.y)
             self.gestures.down(time.time(),time.perf_counter())
         elif not down and self.mouse_was_down:
-            self.gestures.up(time.time(),time.perf_counter());self.press_origin=None
+            self.release_press((point.x,point.y))
         elif down and self.press_origin:
             # Shell may relocate the icon rectangle after feedback/overflow
             # updates. Cancel an actual drag, not that layout change.
-            if max(abs(point.x-self.press_origin[0]),abs(point.y-self.press_origin[1]))>8:
-                self.gestures.cancel();self.press_origin=None
-        if down:self.gestures.tick(time.perf_counter())
+            if self.dragged((point.x,point.y)):self.cancel_press()
+        self.gestures.tick(time.perf_counter())
         self.mouse_was_down=down
     def run(self):
         name=self.window_class;instance=k.GetModuleHandleW(None)
@@ -149,13 +176,8 @@ class Tray:
             try:
                 if msg==0x8001:
                     code=lp&0xffff
-                    action=decode_action(lp)
-                    if code in (0x201,0x203):
-                        point=W.POINT();u.GetCursorPos(C.byref(point));self.press_origin=(point.x,point.y)
-                        self.gestures.down(time.time(),time.perf_counter(),code==0x203);self.mouse_was_down=True
-                    elif code==0x202:
-                        self.gestures.up(time.time(),time.perf_counter());self.mouse_was_down=False;self.press_origin=None
-                    elif action=='menu':
+                    self.handle_click(code,wp)
+                    if decode_action(lp)=='menu':
                         ready=threading.Event();self.events.put(('tray_menu_refresh',ready))
                         ready.wait(1);self.popup()
                 elif msg==0x8002:

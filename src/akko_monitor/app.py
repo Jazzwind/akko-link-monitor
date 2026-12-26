@@ -26,7 +26,10 @@ from .paths import DATA, PROJECT
 from .startup import Registration, MODES
 from .markers import MarkerStore
 from .scroll_page import ScrollPage, FlowFrame
-from . import identity
+from .live_resize import LiveResize
+from .peripherals import LogitechBatteries, akko_row, tooltip
+from .power_panel import BatteryView, PowerPanel
+from . import __version__, appearance, identity
 
 BASE = DATA
 TARGET = '320F:506B'
@@ -34,7 +37,7 @@ TARGET = '320F:506B'
 class App:
     def __init__(self, root, duration=0, record=False):
         self.root = root
-        root.title('AKKO Link Monitor · v0.7')
+        root.title(f'AKKO Link Monitor · v{__version__}')
         root.geometry('1180x900'); root.minsize(720, 420)
         self.closing = False
         self.metrics = {}
@@ -63,6 +66,9 @@ class App:
         self.last_rf_activity=None;self.rf_probes_active=False
         self.battery=None; self.battery_error=None; self.usb=None
         self.last_power_query_manual=False
+        self.logitech=LogitechBatteries(BASE/'logitech-last.json')
+        self.power_panel=None
+        self.manual_pending=None
         self.report_folder=None; self.report_status={}; self.report_logged_update=0
         self.extra_files=[]; self.extra_writers={}
         self.detector=Detector(self.on_auto_event)
@@ -93,13 +99,18 @@ class App:
         self.markers=MarkerStore(BASE);self.mark_feedback=None;self.last_marker_text='尚未手动标记'
         self.manual_outage=None;self.hold_preview=False
         self.settings.setdefault('launch_mode','ManualWindowStartupTray')
+        mode=self.settings.get('window_theme')
+        self.window_theme=mode if isinstance(mode,str) and mode in appearance.MODES else 'system'
+        self.palette=appearance.palette_for(self.window_theme)
         self.build()
+        self.live_resize=LiveResize(self.page)
         try: self.receiver.start()
         except Exception as exc:
+            self.live_resize.close()
             messagebox.showerror('输入监控启动失败', str(exc)); self.closing=True;root.destroy(); return
         self.telemetry.start()
         self.bluetooth.start()
-        self.note('监控 v0.7：默认只读 Windows 接口清单，不周期读取 HID 字符串或 USB 描述符；支持 BT1 / 2.4G / 有线输入。')
+        self.note(f'监控 v{__version__}：输入诊断仅针对 AKKO。罗技优联单独读取键鼠电量，不记录其输入。')
         self.scan()
         root.protocol('WM_DELETE_WINDOW', self.hide_window)
         root.bind('<Unmap>',self.on_unmap)
@@ -109,24 +120,26 @@ class App:
         if duration: root.after(int(duration * 1000), self.close)
 
     def build(self):
-        style = ttk.Style(); style.theme_use('clam')
+        self.style=style=ttk.Style(self.root);style.theme_use('clam')
+        appearance.apply_styles(style,self.palette)
         self.table_font=tkfont.Font(root=self.root,family='Microsoft YaHei UI',size=10)
         self.table_heading_font=tkfont.Font(root=self.root,family='Microsoft YaHei UI',size=10,weight='bold')
         style.configure('Treeview',font=self.table_font,
                         rowheight=max(26,self.table_font.metrics('linespace')+10))
         style.configure('Treeview.Heading',font=self.table_heading_font,padding=(6,6))
-        style.configure('TFrame', background='#f4f6fa')
-        style.configure('TLabel', background='#f4f6fa', font=('Microsoft YaHei UI', 10))
+        style.configure('TLabel',font=('Microsoft YaHei UI', 10))
         style.configure('Title.TLabel', font=('Microsoft YaHei UI', 21, 'bold'))
-        style.configure('Metric.TLabel', font=('Microsoft YaHei UI', 14, 'bold'), foreground='#185c87')
+        style.configure('Metric.TLabel', font=('Microsoft YaHei UI', 14, 'bold'))
         style.configure('TButton',font=self.table_font,padding=(9,5))
-        style.configure('TLabelframe',background='#f4f6fa')
-        style.configure('TLabelframe.Label',background='#f4f6fa',font=('Microsoft YaHei UI',10,'bold'))
+        style.configure('TLabelframe.Label',font=('Microsoft YaHei UI',10,'bold'))
+        self.theme_window(self.root)
         self.page=ScrollPage(self.root);self.page.pack(fill='both',expand=True)
         frame=self.page.content
         self.wrap_label(frame,text='AKKO Link Monitor',style='Title.TLabel').pack(fill='x')
         self.wrap_label(frame,text='AKKO 3098N · BT1 / 2.4G / 有线 USB · 仅异常保存键名，不保存完整输入内容').pack(fill='x',pady=(4,12))
-        overview=ttk.LabelFrame(frame,text='连接与电量',padding=12);overview.pack(fill='x',pady=(0,10))
+        self.power_view=BatteryView(frame,compact=True,dark=self.palette is appearance.DARK)
+        self.power_view.pack(fill='x',pady=(0,12))
+        overview=ttk.LabelFrame(frame,text='AKKO 连接与电量',padding=12);overview.pack(fill='x',pady=(0,10))
         self.status = tk.StringVar(value='正在查询接收器…')
         self.wrap_label(overview,textvariable=self.status,style='Metric.TLabel').pack(fill='x')
         self.bt_label=tk.StringVar(value='BT1：正在读取 Windows 蓝牙连接状态…')
@@ -134,9 +147,9 @@ class App:
         self.summary = tk.StringVar(value='等待来自 AKKO 的输入')
         self.wrap_label(overview,textvariable=self.summary).pack(fill='x',pady=3)
         self.auto_label=tk.StringVar(value='自动判定：等待采集（普通停顿不算掉线）')
-        self.wrap_label(overview,textvariable=self.auto_label,foreground='#8a3900').pack(fill='x',pady=3)
+        self.wrap_label(overview,textvariable=self.auto_label,style='Diagnostic.TLabel').pack(fill='x',pady=3)
         self.battery_label=tk.StringVar(value='电量：正在读取设备上报值…（充电状态及无线侧新鲜度待验证）')
-        self.wrap_label(overview,textvariable=self.battery_label,foreground='#8a5900').pack(fill='x',pady=3)
+        self.wrap_label(overview,textvariable=self.battery_label,style='Battery.TLabel').pack(fill='x',pady=3)
         self.usb_label=tk.StringVar(value='USB 声明轮询：未主动读取；可按需读取 USB 参数，日常仅被动记录输入。')
         self.wrap_label(overview,textvariable=self.usb_label).pack(fill='x',pady=3)
         records=ttk.LabelFrame(frame,text='记录与标记',padding=10);records.pack(fill='x',pady=(0,10))
@@ -149,7 +162,8 @@ class App:
         report_actions=FlowFrame(diagnostics);report_actions.pack(fill='x')
         report_actions.add(ttk.Button(report_actions,text='刷新设备',command=self.scan))
         report_actions.add(ttk.Button(report_actions,text='选择 BT1…',command=self.choose_bluetooth))
-        report_actions.add(ttk.Button(report_actions,text='刷新电量',command=self.refresh_battery_once))
+        report_actions.add(ttk.Button(report_actions,text='刷新 AKKO 电量',command=self.refresh_battery_once))
+        report_actions.add(ttk.Button(report_actions,text='刷新罗技电量',command=self.logitech.refresh))
         report_actions.add(ttk.Button(report_actions,text='读取 USB 参数（按需）',command=self.telemetry.refresh_usb_once))
         self.report_button=report_actions.add(ttk.Button(report_actions,text='启用 USB 报告计时（需 UAC）',command=self.start_reports))
         self.report_label=tk.StringVar(value='实际报告：未启用。只采集 USB 传输头，不采集按键内容，不安装驱动。')
@@ -187,7 +201,15 @@ class App:
         for name,label in [('iface','键盘接口'),('n','事件数'),('last','上次间隔 ms'),('p50','P50 ms'),('p95','P95 ms')]:
             self.timing_tree.heading(name,text=label);self.timing_tree.column(name,width=170)
         self.wrap_label(frame,text='间隔包含正常停顿及系统调度，不能换算成真实无线丢包率；USB 名义 1000 Hz 不代表每秒有 1000 个有效报告。').pack(fill='x',pady=3)
-        self.canvas = tk.Canvas(frame, height=75, background='#102238', highlightthickness=0)
+        for tree in (self.auto_tree,self.tree,self.report_tree,self.timing_tree):
+            for column in tree['columns']:
+                title=tree.heading(column,'text')
+                minimum=self.table_heading_font.measure(title)+18
+                if tree.column(column,'width')<minimum:
+                    tree.column(column,width=minimum)
+        self.canvas = tk.Canvas(frame, height=max(75,self.table_font.metrics('linespace')+54),
+                                background=self.palette.surface, highlightthickness=0)
+        self.canvas.bind('<Configure>',lambda event:self.draw_chart())
         self.canvas.pack(fill='x', pady=(6, 8))
         testframe=FlowFrame(frame);testframe.pack(fill='x')
         testframe.add(ttk.Button(testframe,text='开始 30 秒节拍测试',command=self.start_test))
@@ -196,14 +218,51 @@ class App:
         self.wrap_label(frame,text='节拍测试仅比较人工操作与已收到事件；偏差包含操作误差和系统调度，不能视为射频丢包率。').pack(fill='x',pady=6)
         self.log_label = tk.StringVar(value='日志：未保存。点击“开始保存日志”后，每秒写入 CSV；关闭程序立即停止。')
         self.wrap_label(frame,textvariable=self.log_label).pack(fill='x',pady=5)
-        self.events = tk.Text(frame,width=1,height=8,wrap='word',background='#ffffff',foreground='#23364c',font=('Microsoft YaHei UI',10),state='disabled')
+        self.events = tk.Text(frame,width=1,height=8,wrap='word',relief='flat',font=('Microsoft YaHei UI',10),state='disabled')
+        self.theme_log()
         self.events.pack(fill='both', expand=True, pady=(5, 0))
         self.page.install_wheel_bindings()
+
+    def theme_window(self, window):
+        window.configure(background=self.palette.page)
+        def on_map(event):
+            if event.widget is window:
+                appearance.title_bar(window,self.palette)
+        window.bind('<Map>',on_map,add='+')
+
+    def theme_log(self):
+        p=self.palette
+        self.events.configure(background=p.surface,foreground=p.ink,insertbackground=p.ink,
+                              selectbackground=p.selection,selectforeground='white',
+                              inactiveselectbackground=p.selection)
+
+    def refresh_theme(self):
+        # Keep one consistent palette until a drag has finished.
+        if self.live_resize.layout:return
+        palette=appearance.palette_for(self.window_theme)
+        if palette is self.palette:return
+        self.palette=palette
+        appearance.apply_styles(self.style,palette)
+        self.page.viewport.configure(background=palette.page)
+        self.live_resize.canvas.configure(background=palette.page)
+        self.power_view.set_palette(palette)
+        self.theme_log()
+        self.canvas.configure(background=palette.surface)
+        self.draw_chart()
+        for window in [self.root,*self.root.winfo_children()]:
+            if window is self.root or (isinstance(window,tk.Toplevel) and
+                                      str(window.transient())==str(self.root)):
+                window.configure(background=palette.page)
+                appearance.title_bar(window,palette)
 
     @staticmethod
     def wrap_label(parent,**options):
         label=ttk.Label(parent,anchor='w',justify='left',wraplength=400,**options)
-        label.bind('<Configure>',lambda event:label.configure(wraplength=max(1,event.width-4)),add='+')
+        def wrap(event):
+            width=max(1,event.width-4)
+            if width!=int(label.cget('wraplength')):
+                label.configure(wraplength=width)
+        label.bind('<Configure>',wrap,add='+')
         return label
 
     @staticmethod
@@ -238,6 +297,8 @@ class App:
         else:self.close()  # Never hide an unreachable window if tray failed.
 
     def show_window(self):
+        if self.power_panel:self.power_panel.hide()
+        self.refresh_theme()
         self.root.deiconify();self.root.lift();self.root.focus_force()
 
     def on_unmap(self,event):
@@ -249,6 +310,7 @@ class App:
         if not candidates:
             messagebox.showinfo('尚未找到 BT1','请先在 Windows 中配对 AKKO 3098 BT-1，再重新选择。');return
         dialog=tk.Toplevel(self.root);dialog.title('选择 AKKO BT1');dialog.transient(self.root)
+        self.theme_window(dialog)
         ttk.Label(dialog,text='仅选择你自己的 AKKO 3098 BT-1：',padding=12).pack()
         choice=tk.StringVar(value=candidates[0]['address'])
         for c in candidates:
@@ -294,7 +356,10 @@ class App:
         if not self.tray:return
         state=self.registration.read();mode=self.settings.get('launch_mode','ManualWindowStartupTray')
         self.tray.set_menu([
-          (100,'显示监控窗口',False,True,[]),(101,'刷新电量',False,True,[]),
+          (109,'外设电量（单击图标）',False,True,[]),
+          (101,'刷新 AKKO 电量',False,not self.manual_pending,[]),
+          (111,'正在读取罗技电量…' if self.logitech.busy else '刷新罗技电量',False,not self.logitech.busy,[]),
+          (100,'显示监控窗口',False,True,[]),
           None,
           (108,'标记一次卡顿（双击图标）',False,True,[]),
           (107,('结束' if self.manual_outage else '开始')+'长断联标记（长按 1 秒松开）',bool(self.manual_outage),True,[]),
@@ -305,16 +370,39 @@ class App:
           (106,'停止 USB 报告计时' if self.report_folder else '启用 USB 报告计时（需 UAC）',False,True,[]),
           None,
           (110,state.label,state.registered,True,[]),
+          (0,'监控窗口主题',False,True,[(140+i,label,key==self.window_theme,True,[])
+              for i,(key,label) in enumerate(appearance.MODES.items())]),
           (0,'启动时隐藏窗口',False,True,[(120+i,label,key==mode,True,[]) for i,(key,label) in enumerate(MODES.items())]),
           None,(130,'退出',False,True,[])])
 
     def battery_display_source(self):
-        return self.battery_preview_source or self.active_source
+        source=self.battery_preview_source or self.active_source
+        # After a restart, BT1 may be asleep. Present its labelled cache
+        # without attributing input, changing a sample or enabling RF probes.
+        if (not source and self.bt_battery and not self.battery and not self.battery_error
+                and self.manual_pending!='battery'):
+            return 'BT1'
+        return source
+
+    def battery_rows(self,sample=None):
+        source=self.battery_display_source()
+        return [akko_row(source,sample or self.battery_sample(source),bool(self.battery_preview_source),
+                         self.current_bt_status()),
+                *self.logitech.rows()]
+
+    def show_batteries(self,x,y):
+        if self.power_panel is None:
+            self.power_panel=PowerPanel(self.root,self.refresh_battery_once,self.logitech.refresh,self.show_window)
+        self.logitech.refresh(min_age=30)
+        self.power_panel.show(x,y,self.battery_rows(),self.logitech.busy,bool(self.manual_pending))
 
     def refresh_tray(self):
+        sample=self.battery_sample(self.battery_display_source())
+        rows=self.battery_rows(sample)
+        self.power_view.show(rows)
+        if self.power_panel:
+            self.power_panel.update(rows,self.logitech.busy,bool(self.manual_pending))
         if not self.tray:return
-        source=self.battery_display_source()
-        sample=self.battery_sample(source)
         value,status=sample[:2]
         stale=value=='' and sample[2]!=''
         # Presentation only: keep the source's last number visible without
@@ -322,15 +410,8 @@ class App:
         if stale:value=sample[2]
         text=str(value) if value!='' else '?'
         fg=0x9ba5b3 if value=='' or stale else 0xf07369 if int(value)<30 else 0xf1cb57 if int(value)<60 else 0x7ad6a0
-        label='Windows 缓存；设备测量时间未知' if source=='BT1' else '设备上报；估算精度未校准'
-        if source=='有线 USB':label='有线输入监控；有线电量协议尚未验证'
-        if status=='queries_paused_idle':label='闲置暂停主动查询；旧电量仅供参考'
-        if status=='manual_receiver_read':label='手动读取接收器；无线侧缓存新鲜度未知'
-        if status=='manual_query_failed':label='手动刷新失败：'+str(self.battery_error)+'；请确认 2.4G 模式并按键唤醒后重试'
-        known='（最后已知，当前未更新）' if stale else ''
-        tip=f'AKKO 3098N · {source or "来源待确认"}：{text}%{known}\n{label}；{status}'
-        if self.battery_preview_source:tip+='\n电量来源预览；输入模式仍需按键确认'
-        if sample[3]!='':tip+=f'\n距读取 {self.format_elapsed(sample[3])}'
+        tip=tooltip(rows,self.format_elapsed(sample[3]) if sample[3]!='' else '',
+                    self.battery_error if status=='manual_query_failed' else None)
         background=0x273142
         if self.manual_outage:
             text='断';background=0x8b3ac6;fg=0xffffff
@@ -343,7 +424,7 @@ class App:
             symbol,bg,message,until=self.mark_feedback
             if time.perf_counter()<until:text=symbol;background=bg;fg=0xffffff;tip=message+'\n'+tip
             else:self.mark_feedback=None
-        self.tray.update(text,tip,background,fg)
+        self.tray.update(text,tip[:127],background,fg)
 
     def pump_tray(self):
         while True:
@@ -360,6 +441,11 @@ class App:
             elif event[0]=='tray_menu_refresh':
                 self.refresh_menu()
                 if len(event)>1:event[1].set()
+            elif event[0]=='tray_batteries':
+                try:self.show_batteries(*event[1:])
+                except tk.TclError as exc:
+                    self.note('电量面板打开失败：'+str(exc),'tray_error')
+                    self.show_window()
             elif event[0]=='tray_error':self.note('托盘错误：'+event[1],'tray_error')
             elif event[0]=='tray':
                 try:self.tray_command(event[1])
@@ -378,19 +464,27 @@ class App:
         elif command==106:self.start_reports();self.refresh_menu()
         elif command==107:self.toggle_manual_outage()
         elif command==108:self.mark_incident('tray_menu')
+        elif command==109:self.show_batteries(*self.root.winfo_pointerxy())
+        elif command==111:self.logitech.refresh()
         elif command==110:self.registration.set_registered(not self.registration.read().registered);self.refresh_menu()
         elif 120<=command<=122:
             self.settings['launch_mode']=list(MODES)[command-120];self.save_settings();self.refresh_menu()
+        elif 140<=command<=142:
+            self.window_theme=list(appearance.MODES)[command-140]
+            self.settings['window_theme']=self.window_theme
+            self.refresh_theme();self.save_settings();self.refresh_menu()
         elif command==130:self.close()
 
     def refresh_battery_once(self):
         now=time.perf_counter();last=self.last_sources.get(self.active_source)
         recent=last is not None and now-last<3
         if self.active_source=='BT1' or (self.current_bt_status() is True and not recent):
+            self.manual_pending='bt_battery'
             self.battery_preview_source='BT1' if self.active_source!='BT1' else ''
             self.telemetry.refresh()
             self.note('手动刷新 BT1：只读取 Windows 电量缓存，不主动查询接收器。','manual_battery_query')
         else:
+            self.manual_pending='battery'
             self.battery_preview_source='2.4G' if self.active_source=='有线 USB' else ''
             self.telemetry.refresh_power_once()
             self.battery_label.set('正在手动查询一次接收器电量（可能唤醒键盘）；不会恢复闲置轮询。')
@@ -430,12 +524,13 @@ class App:
         if self.scan_busy or self.closing: return
         self.scan_busy = True
         def worker():
-            try: self.scan_queue.put(([r for r in inventory() if source_for(r.get('path',''))], None))
+            try: self.scan_queue.put((inventory(), None))
             except Exception as exc: self.scan_queue.put((None, str(exc)))
         threading.Thread(target=worker, daemon=True).start()
 
     def pump(self):
         if self.closing: return
+        self.logitech.poll()
         for _ in range(3000):
             try: event = self.receiver.events.get_nowait()
             except queue.Empty: break
@@ -492,6 +587,7 @@ class App:
                         self.update_probe_policy(self.bt_observed);self.render_selected_battery()
                     if old!=connected:self.note('BT1 Windows 连接状态：'+('已连接' if connected else '已断开（也可能主动切换模式 / 关机）'),'bluetooth_status')
             elif kind=='bt_battery':
+                if self.manual_pending==kind:self.manual_pending=None
                 self.bt_battery_error=error
                 if not error:
                     self.bt_battery=data
@@ -512,6 +608,7 @@ class App:
             elif kind=='battery':
                 # Ignore an in-flight result if the user has disabled active queries.
                 manual=bool(data and data.get('manual_query'))
+                if manual and self.manual_pending==kind:self.manual_pending=None
                 if not manual and not self.rf_probes_active:continue
                 self.battery_error=error
                 self.last_power_query_manual=manual
@@ -534,6 +631,8 @@ class App:
             self.scan_busy = False
             if error: self.note('设备查询失败（不计作掉线）：'+error, 'error')
             else:
+                self.logitech.receiver_changed(any(r.get('vid_pid')=='046D:C52B' for r in rows))
+                rows=[r for r in rows if source_for(r.get('path',''))]
                 target = [r for r in rows if r['vid_pid'] == TARGET]
                 new = bool(target)
                 if self.present is not None and self.present != new:
@@ -550,7 +649,8 @@ class App:
         except queue.Empty: pass
         self.render()
         self.pump_tray()
-        self.root.after(50, self.pump)
+        if not self.closing:
+            self.root.after(50, self.pump)
 
     @staticmethod
     def interface(path):
@@ -644,6 +744,7 @@ class App:
 
     def sample(self):
         if self.closing: return
+        if self.root.winfo_ismapped():self.refresh_theme()
         now = time.perf_counter(); elapsed = now-self.last_sample
         stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
         total = 0
@@ -676,11 +777,13 @@ class App:
     def draw_chart(self):
         c = self.canvas; c.delete('all')
         w = c.winfo_width(); h = c.winfo_height()
-        c.create_text(12,12,anchor='nw',text='输入活动趋势 · 近 120 秒 · 取最活跃接口的按下次数/秒', fill='#b8cde3')
+        title=c.create_text(12,6,anchor='nw',text='输入活动趋势 · 近 120 秒 · 取最活跃接口的按下次数/秒',
+                            fill=self.palette.muted,width=max(1,w-24))
+        plot_height=max(1,h-16-c.bbox(title)[3])
         high = max(5, max(self.history, default=0))
         points=[]
-        for i,v in enumerate(self.history): points.extend((12+i*(w-24)/119,h-10-v/high*(h-40)))
-        if len(points)>=4: c.create_line(*points, fill='#55c6e8',width=2)
+        for i,v in enumerate(self.history): points.extend((12+i*(w-24)/119,h-10-v/high*plot_height))
+        if len(points)>=4: c.create_line(*points, fill=self.palette.metric,width=2)
 
     def toggle_capture(self):
         if self.test: return
@@ -895,6 +998,7 @@ class App:
                            'power_queries_enabled':self.probes_enabled.get(),'input_capture_enabled':self.capture},
                'power_queries_active':self.rf_probes_active,'power_query_idle_seconds':RF_IDLE_SECONDS,
                'device_access_policy':'os_inventory_only_usb_descriptors_on_demand',
+               'logitech_battery_policy':'unifying_on_arrival_and_on_demand',
                'last_observed_input_source':self.active_source,'bluetooth_connected':self.current_bt_status(),
                'battery_preview_source':self.battery_preview_source,
                'bluetooth_battery':self.bt_battery,'bluetooth_battery_error':self.bt_battery_error,
@@ -957,6 +1061,11 @@ class App:
     def close(self):
         if self.closing: return
         self.closing=True
+        self.live_resize.close()
+        # This app owns the Tk root. Include callbacks from a pending layout
+        # and any earlier pump still queued when shutting down mid-refresh.
+        for timer in self.root.tk.call('after','info'):
+            self.root.after_cancel(timer)
         if self.manual_outage:self.toggle_manual_outage(closing=True)
         try:self.detector.close(time.perf_counter())
         except OSError:pass
@@ -970,7 +1079,7 @@ class App:
             for file in self.logfiles+self.extra_files:
                 try:file.close()
                 except OSError:pass
-            for stop in ([self.tray.stop] if self.tray else [])+[self.telemetry.stop,self.bluetooth.stop,self.receiver.stop]:
+            for stop in ([self.tray.stop] if self.tray else [])+[self.logitech.stop,self.telemetry.stop,self.bluetooth.stop,self.receiver.stop]:
                 try:stop()
                 except (OSError,RuntimeError):pass
             self.root.destroy()

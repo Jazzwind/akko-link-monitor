@@ -6,10 +6,10 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("AKKO Link Monitor")]
 [assembly: AssemblyProduct("AKKO Link Monitor")]
-[assembly: AssemblyDescription("AKKO keyboard battery and link monitor")]
+[assembly: AssemblyDescription("Peripheral batteries and AKKO keyboard link monitor")]
 [assembly: AssemblyCompany("Jazzwind")]
-[assembly: AssemblyVersion("0.7.0.0")]
-[assembly: AssemblyFileVersion("0.7.0.0")]
+[assembly: AssemblyVersion("0.8.2.0")]
+[assembly: AssemblyFileVersion("0.8.2.0")]
 
 internal static class Program {
     [STAThread]

@@ -7,7 +7,7 @@ class ScrollPage(ttk.Frame):
     def __init__(self,parent):
         super().__init__(parent)
         self.rowconfigure(0,weight=1);self.columnconfigure(0,weight=1)
-        self.viewport=tk.Canvas(self,highlightthickness=0,background='#f4f6fa',
+        self.viewport=tk.Canvas(self,highlightthickness=0,background=ttk.Style(self).lookup('TFrame','background'),
                                 yscrollincrement=24,xscrollincrement=24)
         self.vertical=ttk.Scrollbar(self,orient='vertical',command=self.viewport.yview)
         self.viewport.configure(yscrollcommand=self.vertical.set)
@@ -15,6 +15,8 @@ class ScrollPage(ttk.Frame):
         self.vertical.grid(row=0,column=1,sticky='ns')
         self.content=ttk.Frame(self,padding=20)
         self.window=self.viewport.create_window(0,0,window=self.content,anchor='nw')
+        self.region=None
+        self.viewport_height=0
         self.content.bind('<Configure>',self.resize,add='+')
         self.viewport.bind('<Configure>',self.resize,add='+')
         self.wheel_tag='AkkoScrollPage'+str(id(self))
@@ -26,9 +28,22 @@ class ScrollPage(ttk.Frame):
         # Always fit the viewport. Children wrap/reflow instead of widening the
         # entire page; only data tables retain local horizontal scrolling.
         width=max(1,self.viewport.winfo_width())
-        height=max(self.viewport.winfo_height(),self.content.winfo_reqheight())
-        self.viewport.itemconfigure(self.window,width=width,height=height)
-        self.viewport.configure(scrollregion=(0,0,width,height))
+        visible=self.viewport.winfo_height()
+        height=max(visible,self.content.winfo_reqheight())
+        # Leave the item height natural so a shorter wrapped label also shrinks
+        # the scrollable frame. A vertical-only drag never has to reflow it.
+        if not self.region or self.region[2]!=width:
+            self.viewport.itemconfigure(self.window,width=width)
+        region=(0,0,width,height)
+        if self.region!=region or self.viewport_height!=visible:
+            # A Configure event already sees the new viewport height. Compare
+            # the offset to the previous one to preserve a bottom-aligned log.
+            offset=self.viewport.canvasy(0)
+            at_end=self.region and offset>0 and offset+max(self.viewport_height,visible)>=self.region[3]
+            self.viewport_height=visible
+            self.region=region
+            self.viewport.configure(scrollregion=region)
+            if at_end:self.viewport.yview_moveto(1)
 
     def install_wheel_bindings(self):
         def visit(widget):
@@ -55,6 +70,16 @@ class ScrollPage(ttk.Frame):
         return 'break'
 
 
+def flow_layout(items, width):
+    x=y=row_height=0
+    layout=[]
+    for item,w,h in items:
+        if x and x+w+8>width:y+=row_height+6;x=0;row_height=0
+        layout.append((item,x,y,w,h))
+        row_height=max(row_height,h);x+=w+8
+    return layout,y+row_height+6
+
+
 class FlowFrame(ttk.Frame):
     """Keep related controls together and wrap groups at the available width."""
     def __init__(self,parent):
@@ -76,17 +101,12 @@ class FlowFrame(ttk.Frame):
     def reflow(self):
         self.pending=None
         if not self.winfo_exists():return
-        width=max(1,self.winfo_width());x=0;y=0;row_height=0;layout=[]
-        for widget in self.items:
-            wanted=widget.winfo_reqwidth()+8
-            height=widget.winfo_reqheight()
-            if x and x+wanted>width:y+=row_height+6;x=0;row_height=0
-            layout.append((widget,x,y,wanted-8,height))
-            row_height=max(row_height,height);x+=wanted
+        items=((w,w.winfo_reqwidth(),w.winfo_reqheight()) for w in self.items)
+        layout,height=flow_layout(items,max(1,self.winfo_width()))
         signature=tuple((str(widget),x,y,w,h) for widget,x,y,w,h in layout)
         if signature==self.signature:return
         self.signature=signature
-        self.configure(height=y+row_height+6)
+        self.configure(height=height)
         for widget,x,y,w,h in layout:widget.place(x=x,y=y,width=w,height=h)
 
     def cleanup(self,event):
