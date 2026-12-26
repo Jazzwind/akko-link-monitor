@@ -4,6 +4,8 @@
 
 托盘数字仍是 AKKO 的电量。**悬停**看三台设备的摘要，**单击**展开电量面板。点「刷新罗技」只查询罗技键鼠，点「连接诊断」进入原监控窗口。双击记录卡顿，长按约 1 秒松开可开始或结束长断联标记。
 
+[开始使用](#开始使用) · [托盘操作](#托盘与卡顿标记) · [电量说明](#电量的实际含义) · [参考项目与致谢](#参考项目与致谢)
+
 > 这是独立的诊断工具，不是 AKKO 官方软件。电量是设备估算或 Windows 缓存；疑似卡键、查询超时和蓝牙断开都不能单独证明硬件故障。工具不刷固件、不改键、不注入松开事件，也不能修复射频干扰。
 
 ## 功能
@@ -204,8 +206,20 @@ Invoke-GitChecked -c credential.username=Jazzwind push -u origin main
 
 `.gitignore` 对根目录采用发布白名单，只允许入口、源码、测试、脚本、文档和许可证；旧日志、分析、固件等保持本地。发布检查不能代替人工检查新加入的文字或截图。以后更新请使用正常的 Git 提交／推送流程，不重复执行首次推送脚本。
 
+## 参考项目与致谢
+
+感谢以下开源项目的作者和贡献者。AKKO Link Monitor 将三台设备的电量集中在一个托盘图标中，开发时参考了这些项目的做法。
+
+| GitHub 项目 | 仓库所有者 | 参考内容 |
+|---|---|---|
+| [BatterySenti](https://github.com/sayuriovo/BatterySenti) | sayuriovo | 逐一查询优联接收器的配对槽位，识别共用接收器的键盘和鼠标。 |
+| [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) | krisgfx9 | 在 HID++ 短报文和长报文通道中识别与查询请求匹配的回复。 |
+| [Octans](https://github.com/s0ng1v/Octans) | s0ng1v | 处理查询超时和充电时缺少有效电量的情况，避免把未知电量显示成 0%。 |
+| [2.4G-battery-viewer](https://github.com/yszyszysz233/2.4G-battery-viewer) | yszyszysz233 | 在托盘图标上直接显示电量数字，管理 Win32 窗口和 HID 并发读写。 |
+| [SteamMonitorTray](https://github.com/Jazzwind/SteamMonitorTray) | Jazzwind | 检查登录自启动状态，区分手动启动与登录启动时的窗口显示策略。 |
+
+罗技电量查询使用本项目的 Win32 通信代码，无需安装上述工具。核对设备协议时还参考了 [Logitech HID++ 2.0 文档](https://github.com/Logitech/cpg-docs/blob/master/hidpp20/README.rst)、[Linux HID++ 驱动](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-logitech-hidpp.c) 和 [AKKO 官方资料](https://en.akkogear.com/download/)。
+
 ## 许可与参考
 
-MIT，见 [LICENSE](LICENSE)。
-
-参考 [2.4G-battery-viewer](https://github.com/yszyszysz233/2.4G-battery-viewer) 的数字托盘思路，以及 [SteamMonitorTray](https://github.com/Jazzwind/SteamMonitorTray) 的自启动和窗口策略。[AKKO 官方资料](https://en.akkogear.com/download/)用于型号与协议核对。
+本项目采用 [MIT 许可](LICENSE)。各项目的具体源码链接、移植范围和许可声明见[第三方说明](docs/THIRD_PARTY.md)。
